@@ -1,7 +1,7 @@
 {
     "id": "offline-voice-input",
     "name": "离线语音输入",
-    "version": "0.4.0",
+    "version": "0.5.0",
     "author": "CaDt-DataLens",
     "description": "在 AI 输入框旁添加麦克风，内置中英离线转写引擎，并支持新版应用的 MCP 和服务商转写设置。",
     "entry": "main.js",
