@@ -1,9 +1,10 @@
-# Builds a Windows x64 plugin ZIP with the local runtime and a verified model.
+# Builds a Windows x64 plugin ZIP with the local runtime and verified models.
 # Run from any directory with CMake 3.24+ and VS 2022 C++ Build Tools available.
 [CmdletBinding()]
 param(
     [string] $CMakePath = 'cmake.exe',
     [string] $ModelPath = '',
+    [string] $VadPath = '',
     [string] $WhisperArchive = '',
     [string] $OutputDir = ''
 )
@@ -21,21 +22,27 @@ $zipPath = Join-Path $output "$name.zip"
 if (Test-Path -LiteralPath $zipPath) { throw "Output already exists: $zipPath" }
 
 $buildDir = Join-Path $repo ".cadt\tmp\$name"
-$modelName = 'ggml-base-q5_1.bin'
-$modelHash = '422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898'
-if (!$ModelPath) {
-    New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
-    $ModelPath = Join-Path $buildDir $modelName
-    if (!(Test-Path -LiteralPath $ModelPath)) {
-        $download = "$ModelPath.download"
-        $url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$modelName"
-        & curl.exe --fail --location --retry 1 --max-time 180 $url --output $download
-        if ($LASTEXITCODE -ne 0) { throw 'Model download failed. Supply -ModelPath with a local copy.' }
-        if ((Get-FileHash -LiteralPath $download).Hash -ne $modelHash) { throw 'Downloaded model SHA-256 mismatch.' }
-        Move-Item -LiteralPath $download -Destination $ModelPath
+function Get-PinnedModel([string] $Path, [string] $Name, [string] $Url, [string] $Hash) {
+    if (!$Path) {
+        New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
+        $Path = Join-Path $buildDir $Name
+        if (!(Test-Path -LiteralPath $Path)) {
+            $download = "$Path.download"
+            & curl.exe --fail --location --retry 1 --max-time 180 $Url --output $download
+            if ($LASTEXITCODE -ne 0) { throw "Download failed for $Name. Use -ModelPath or -VadPath to supply a local copy." }
+            if ((Get-FileHash -LiteralPath $download).Hash -ne $Hash) { throw "Downloaded model SHA-256 mismatch: $Name" }
+            Move-Item -LiteralPath $download -Destination $Path
+        }
     }
+    if ((Get-FileHash -LiteralPath $Path).Hash -ne $Hash) { throw "Model SHA-256 mismatch: $Path" }
+    return (Resolve-Path -LiteralPath $Path).Path
 }
-if ((Get-FileHash -LiteralPath $ModelPath).Hash -ne $modelHash) { throw "Model SHA-256 mismatch: $ModelPath" }
+$modelName = 'ggml-base-q5_1.bin'
+$modelURL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$modelName"
+$ModelPath = Get-PinnedModel $ModelPath $modelName $modelURL '422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898'
+$vadName = 'ggml-silero-v6.2.0.bin'
+$vadURL = "https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/$vadName"
+$VadPath = Get-PinnedModel $VadPath $vadName $vadURL '2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987'
 
 $configure = @('-S', (Join-Path $PSScriptRoot 'engine'), '-B', $buildDir, '-G', 'Visual Studio 17 2022', '-A', 'x64')
 if ($WhisperArchive) { $configure += "-DWHISPER_ARCHIVE=$((Resolve-Path -LiteralPath $WhisperArchive).Path)" }
@@ -51,8 +58,12 @@ $files = [ordered]@{
     'LICENSE' = Join-Path $repo 'LICENSE'
     'licenses/whisper-cpp-LICENSE.txt' = Join-Path $buildDir 'whisper-cpp-LICENSE.txt'
     'licenses/THIRD-PARTY-LICENSES.txt' = Join-Path $PSScriptRoot 'engine\THIRD-PARTY-LICENSES.txt'
-    'runtime/cadt-voice.exe' = Join-Path $buildDir 'bin\Release\cadt-voice.exe'
-    "models/$modelName" = (Resolve-Path -LiteralPath $ModelPath).Path
+    "models/$modelName" = $ModelPath
+    "models/$vadName" = $VadPath
+}
+$runtimeFiles = @('cadt-voice.exe', 'whisper.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu-x64.dll', 'ggml-cpu-haswell.dll')
+foreach ($file in $runtimeFiles) {
+    $files["runtime/$file"] = Join-Path $buildDir "bin\Release\$file"
 }
 [long] $size = 0
 foreach ($file in $files.Values) { $size += (Get-Item -LiteralPath $file).Length }

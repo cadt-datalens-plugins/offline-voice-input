@@ -7,6 +7,11 @@ https://github.com/openai/whisper
 https://huggingface.co/ggerganov/whisper.cpp
 Copyright (c) 2022 OpenAI
 
+Silero VAD v6.2.0, ggml-silero-v6.2.0.bin
+https://github.com/snakers4/silero-vad
+https://huggingface.co/ggml-org/whisper-vad
+Copyright (c) 2020-present Silero Team
+
 MIT License
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

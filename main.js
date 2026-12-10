@@ -108,15 +108,71 @@ function withWordSpacing(text, before, after) {
     return (headSpace ? ' ' : '') + text + (tailSpace ? ' ' : '');
 }
 
+function draftInsertionAnchor(value, anchor, focused) {
+    if (!focused || !anchor) return {value, start: value.length, end: value.length};
+    return !anchor.changed && value === anchor.value ? anchor : null;
+}
+
 function insertDraft(input, anchor, text) {
     const insertion = withWordSpacing(text, anchor.value.slice(0, anchor.start), anchor.value.slice(anchor.end));
     input.focus();
     input.setSelectionRange(anchor.start, anchor.end);
     // insertText 走浏览器的撤销栈。兼容不支持该操作的 WebView。
-    if (!document.execCommand('insertText', false, insertion)) {
+    if (document.activeElement !== input || !document.execCommand('insertText', false, insertion)) {
         input.setRangeText(insertion, anchor.start, anchor.end, 'end');
         input.dispatchEvent(new Event('input', {bubbles: true}));
     }
+}
+
+function microphoneLevel(samples) {
+    let energy = 0;
+    for (const sample of samples) energy += sample * sample;
+    return Math.min(1, Math.max(0, (Math.sqrt(energy / samples.length) - 0.005) * 5));
+}
+
+function showWaveform(canvas, stream) {
+    const width = 96;
+    const height = 24;
+    const bars = new Float32Array(24);
+    const scale = window.devicePixelRatio || 1;
+    canvas.width = width * scale;
+    canvas.height = height * scale;
+    const draw = canvas.getContext('2d');
+    if (!draw) return;
+    draw.scale(scale, scale);
+    draw.fillStyle = getComputedStyle(canvas).color;
+    const audio = new AudioContext();
+    const source = audio.createMediaStreamSource(stream);
+    const analyser = audio.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+    const samples = new Float32Array(analyser.fftSize);
+    let previous = -Infinity;
+    let frame = 0;
+
+    function render(now) {
+        frame = requestAnimationFrame(render);
+        if (now - previous < 45) return;
+        previous = now;
+        analyser.getFloatTimeDomainData(samples);
+        bars.copyWithin(0, 1);
+        bars[bars.length - 1] = microphoneLevel(samples);
+        draw.clearRect(0, 0, width, height);
+        draw.beginPath();
+        bars.forEach((level, index) => {
+            const barHeight = 4 + level * 16;
+            draw.roundRect(index * 4 + 1, (height - barHeight) / 2, 2, barHeight, 1);
+        });
+        draw.fill();
+    }
+
+    void audio.resume().catch(error => console.warn('无法读取录音电平', error));
+    frame = requestAnimationFrame(render);
+    return () => {
+        cancelAnimationFrame(frame);
+        source.disconnect();
+        void audio.close().catch(error => console.warn('无法关闭录音电平监测', error));
+    };
 }
 
 function handleRecording(stream, job, handlers) {
@@ -153,6 +209,7 @@ function mount(cadt) {
     const panel = input.closest('#ai-panel');
     const button = document.createElement('button');
     const copy = document.createElement('button');
+    const wave = document.createElement('canvas');
     const lifetime = new AbortController();
     const on = {signal: lifetime.signal};
     let active = null;
@@ -164,28 +221,36 @@ function mount(cadt) {
     button.className = copy.className = 'ai-pill';
     button.style.minWidth = '28px';
     button.style.paddingInline = '5px';
+    wave.id = 'offline-voice-waveform';
+    wave.setAttribute('aria-hidden', 'true');
+    wave.style.cssText = 'width:96px;height:24px;min-width:32px;flex:0 1 auto;color:var(--muted);pointer-events:none';
     copy.textContent = '复制转写';
-    anchorButton.before(copy, button);
+    anchorButton.before(copy, wave, button);
 
     function refresh() {
         const phase = active?.phase;
+        const recording = phase === 'recording';
         const label = {
             preparing: '正在启动本机语音引擎，点击取消',
             recording: '正在录音，点击停止并转写',
             transcribing: '正在本机转写，点击取消',
         }[phase] || '离线语音输入';
-        button.innerHTML = phase === 'recording' ? stopIcon : phase ? cancelIcon : micIcon;
+        button.innerHTML = recording ? stopIcon : phase ? cancelIcon : micIcon;
         button.dataset.tip = label;
         button.setAttribute('aria-label', label);
-        button.setAttribute('aria-pressed', String(phase === 'recording'));
+        button.setAttribute('aria-pressed', String(recording));
         button.classList.toggle('active', !!phase);
+        button.style.color = recording ? 'var(--danger, #e05252)' : '';
+        button.style.background = recording ? 'color-mix(in srgb, var(--danger, #e05252) 12%, transparent)' : '';
         copy.classList.toggle('hidden', !pendingText);
+        wave.classList.toggle('hidden', !recording || !active?.stopWaveform);
     }
 
     function end(job, message) {
         if (!job || active !== job) return;
         active = null;
         clearTimeout(job.timer);
+        job.stopWaveform?.();
         job.controller.abort();
         refresh();
         if (message) cadt.flash(message);
@@ -194,6 +259,8 @@ function mount(cadt) {
     function finish(job) {
         job.phase = 'transcribing';
         clearTimeout(job.timer);
+        job.stopWaveform?.();
+        job.stopWaveform = null;
         try {
             job.stopRecording();
             refresh();
@@ -208,10 +275,10 @@ function mount(cadt) {
             const text = await transcribe(recording, job.port, job.controller.signal);
             if (active !== job) return;
             if (!text) throw new Error('没有识别到内容，请再说一次');
-            const {anchor, host, sessionId} = job;
-            const composerFocused = document.activeElement === input || document.activeElement === button;
-            if (!anchor.changed && !composing && composerFocused && host.isOpen() && !input.disabled && !input.readOnly
-                && host.bridgeComposerExpandState(sessionId)?.ok && input.value === anchor.value) {
+            const {host, sessionId} = job;
+            const anchor = draftInsertionAnchor(input.value, job.anchor, document.activeElement === input);
+            if (anchor && !job.sessionChanged && !composing && host.isOpen() && !input.disabled && !input.readOnly
+                && host.bridgeComposerExpandState(sessionId)?.ok) {
                 insertDraft(input, anchor, text);
                 end(job, '转写已插入草稿');
             } else {
@@ -231,13 +298,15 @@ function mount(cadt) {
             cadt.flash('当前 WebView2 无法访问麦克风');
             return;
         }
-        const anchor = {value: input.value, start: input.selectionStart, end: input.selectionEnd, changed: false};
+        const anchor = document.activeElement === input
+            ? {value: input.value, start: input.selectionStart, end: input.selectionEnd, changed: false}
+            : null;
         const job = {anchor, host, sessionId, controller: new AbortController(), phase: 'preparing'};
         active = job;
         refresh();
         const {signal} = job.controller;
         const off = host.bridgeOnSessionSwitch(() => {
-            if (job.phase === 'transcribing') anchor.changed = true;
+            if (job.phase === 'transcribing') job.sessionChanged = true;
             else end(job, '会话已切换，录音已取消');
         });
         signal.addEventListener('abort', off, {once: true});
@@ -251,6 +320,11 @@ function mount(cadt) {
             }
             handleRecording(stream, job, {fail: end, result: onResult});
             job.phase = 'recording';
+            try {
+                job.stopWaveform = showWaveform(wave, stream);
+            } catch (error) {
+                console.warn('无法显示录音声波', error);
+            }
             job.timer = setTimeout(() => finish(job), maxRecordingMs);
             refresh();
         } catch (error) {
@@ -284,7 +358,7 @@ function mount(cadt) {
             cadt.flash('暂时无法复制转写文字，请再试一次');
         }
     }, on);
-    input.addEventListener('input', () => { if (active) active.anchor.changed = true; }, on);
+    input.addEventListener('input', () => { if (active?.anchor) active.anchor.changed = true; }, on);
     input.addEventListener('compositionstart', () => { composing = true; }, on);
     input.addEventListener('compositionend', () => { composing = false; }, on);
     const cancelOnEscape = event => {
@@ -307,6 +381,7 @@ function mount(cadt) {
         visibility.disconnect();
         button.remove();
         copy.remove();
+        wave.remove();
     };
     window.addEventListener('pagehide', dispose, on);
     refresh();

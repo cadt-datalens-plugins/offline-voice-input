@@ -1,2 +1,3 @@
 runtime/*.exe binary
+runtime/*.dll binary
 models/*.bin binary

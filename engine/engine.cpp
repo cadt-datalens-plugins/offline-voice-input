@@ -1,6 +1,7 @@
 // 离线语音插件的本机服务。宿主分配回环端口，录音在内存中送给 Whisper。
 // 两条 HTTP 路由分别处理启动探测和来自 CaDt-DataLens WebView 的 WAV 转写。
 #include <windows.h>
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include "httplib.h"
+#include "ggml-backend.h"
 #include "whisper.h"
 
 namespace {
@@ -20,6 +22,7 @@ constexpr size_t max_wav_size = header_size + max_samples * 2;
 constexpr auto listen_host = "127.0.0.1";
 constexpr auto origin_http = "http://wails.localhost";
 constexpr auto origin_https = "https://wails.localhost";
+constexpr auto vad_model = "models/ggml-silero-v6.2.0.bin";
 
 int service_port() {
     const char * value = std::getenv("CADT_VOICE_PORT");
@@ -58,17 +61,50 @@ std::vector<float> decode_wav(std::string_view data) {
     return samples;
 }
 
+std::string simplified_chinese(const std::string & text) {
+    if (text.empty()) return text;
+    const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), int(text.size()), nullptr, 0);
+    if (count <= 0) return text;
+    std::wstring source(count, L'\0');
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), int(text.size()), source.data(), count)) return text;
+    const int length = LCMapStringEx(L"zh-CN", LCMAP_SIMPLIFIED_CHINESE, source.data(), count,
+                                    nullptr, 0, nullptr, nullptr, 0);
+    if (length <= 0) return text;
+    std::wstring mapped(length, L'\0');
+    if (!LCMapStringEx(L"zh-CN", LCMAP_SIMPLIFIED_CHINESE, source.data(), count,
+                       mapped.data(), length, nullptr, nullptr, 0)) return text;
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, mapped.data(), length, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0) return text;
+    std::string result(bytes, '\0');
+    if (!WideCharToMultiByte(CP_UTF8, 0, mapped.data(), length, result.data(), bytes, nullptr, nullptr)) return text;
+    return result;
+}
+
 void transcribe(whisper_context * context, const httplib::Request & request, httplib::Response & response) {
     const auto wav = decode_wav(request.body);
     if (wav.empty()) {
         response.status = 400;
         return;
     }
-    auto params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
-    params.language = "auto";
+    auto params = whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH);
+    params.language = "zh-en";
+    params.initial_prompt = "以下是简体中文和 English 听写。";
     params.n_threads = 4;
+    // 一帧 20 ms，短录音保留两秒左右余量，长录音使用模型的完整窗口。
+    const int max_context = whisper_n_audio_ctx(context);
+    constexpr int samples_per_frame = WHISPER_SAMPLE_RATE / 50;
+    const int frames = (int(wav.size()) + samples_per_frame - 1) / samples_per_frame;
+    params.audio_ctx = std::min(max_context, std::max(384, frames + 120));
+    params.vad = true;
+    params.vad_model_path = vad_model;
+    params.vad_params = whisper_vad_default_params();
+    params.vad_params.min_speech_duration_ms = 150;
+    params.vad_params.speech_pad_ms = 450;
+    params.beam_search.beam_size = 3;
+    params.greedy.best_of = 1;
+    params.temperature_inc = 0;
+    params.suppress_nst = true;
     params.no_context = true;
-    params.no_timestamps = true;
     params.print_progress = false;
     params.print_realtime = false;
     params.print_timestamps = false;
@@ -80,7 +116,7 @@ void transcribe(whisper_context * context, const httplib::Request & request, htt
     const int segments = whisper_full_n_segments(context);
     for (int i = 0; i < segments; ++i) text += whisper_full_get_segment_text(context, i);
     response.set_header("Cache-Control", "no-store");
-    response.set_content(std::move(text), "text/plain; charset=utf-8");
+    response.set_content(simplified_chinese(text), "text/plain; charset=utf-8");
 }
 
 void serve_voice(httplib::Server & server, whisper_context * context, std::string authority) {
@@ -128,6 +164,11 @@ int main() {
     const int port = service_port();
     if (port == 0) {
         std::cerr << "CaDt-DataLens did not assign a voice service port.\n";
+        return 1;
+    }
+    ggml_backend_load_all_from_path("runtime");
+    if (!ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        std::cerr << "Cannot load a compatible voice CPU backend.\n";
         return 1;
     }
     auto params = whisper_context_default_params();
