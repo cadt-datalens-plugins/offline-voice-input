@@ -1,0 +1,13 @@
+{
+    "id": "offline-voice-input",
+    "name": "离线语音输入",
+    "version": "0.2.0",
+    "author": "CaDt-DataLens",
+    "description": "在 AI 输入框旁添加麦克风。完整安装包自带本地 Whisper 引擎和多语言模型。",
+    "entry": "main.js",
+    "license": "Apache-2.0",
+    "homepage": "https://gitee.com/cadt-datalens-plugins/offline-voice-input",
+    "repository": "https://gitee.com/cadt-datalens-plugins/offline-voice-input.git",
+    "keywords": ["语音输入", "听写", "离线", "whisper.cpp"],
+    "minAppVersion": "1.4.0"
+}
