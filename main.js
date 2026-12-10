@@ -98,7 +98,39 @@ async function transcribe(recording, port, signal) {
     const response = await localRequest(port, '/inference', AbortSignal.any([signal, AbortSignal.timeout(120000)]), wav);
     if (response.status === 429) throw new Error('本机语音引擎正在处理另一段录音，请稍后重试');
     if (!response.ok) throw new Error(`本机识别服务返回 HTTP ${response.status}`);
-    return (await response.text()).trim();
+    return normalizeChinesePunctuation((await response.text()).trim());
+}
+
+function normalizeChinesePunctuation(text) {
+    const fullWidth = {',': '，', '.': '。', '?': '？', '!': '！', ':': '：', ';': '；'};
+    // 先跳过网址、反引号内的代码和数字内部的分隔符，再逐句统一标点。
+    const tokens = /`[^`\r\n]*`|https?:\/\/[^\s\p{Script=Han}，。！？；：、<>"`]*[A-Za-z0-9#/_=%+\-]|(?<=[A-Za-z0-9])\.(?=[A-Za-z0-9])|(?<=\d)[,:](?=\d)|\.{2,}|(?:(?<end>[.?!]+|[。！？\r\n]+)|(?<separator>[,;:]))[ \t]*/giu;
+    const result = [];
+    const marks = [];
+    let sentenceStart = 0;
+    function appendSentence(end) {
+        if (/\p{Script=Han}/u.test(text.slice(sentenceStart, end))) {
+            for (const mark of marks) {
+                result.push(text.slice(sentenceStart, mark.start).replace(/[ \t]+$/, ''), mark.value);
+                sentenceStart = mark.end;
+            }
+        }
+        result.push(text.slice(sentenceStart, end));
+        sentenceStart = end;
+        marks.length = 0;
+    }
+    for (const match of text.matchAll(tokens)) {
+        const {end, separator} = match.groups;
+        const punctuation = separator || (end && /^[.?!]/.test(end) ? end : '');
+        if (punctuation) marks.push({
+            start: match.index,
+            end: match.index + match[0].length,
+            value: Array.from(punctuation, char => fullWidth[char]).join(''),
+        });
+        if (end) appendSentence(match.index + match[0].length);
+    }
+    appendSentence(text.length);
+    return result.join('');
 }
 
 // 只在两个拉丁/数字词边界之间补空格，中文和标点原样插入。

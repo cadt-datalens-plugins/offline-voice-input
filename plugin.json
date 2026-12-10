@@ -1,7 +1,7 @@
 {
     "id": "offline-voice-input",
     "name": "离线语音输入",
-    "version": "0.3.0",
+    "version": "0.3.1",
     "author": "CaDt-DataLens",
     "description": "在 AI 输入框旁添加麦克风，自带本机引擎，支持简体中文、英文和中英混说。",
     "entry": "main.js",
