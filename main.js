@@ -1,12 +1,22 @@
-// 离线语音输入：在 AI 面板录音，经插件自带的本机 Whisper 引擎转写，再插回原草稿。
-// 插件卸载、关闭面板或切换会话时释放麦克风，录音数据只在内存中传递。
+// 语音输入：录音经本机 Whisper、MCP 工具或服务商转写，再插回原草稿。
+// 插件卸载、关闭面板或切换会话时释放麦克风。离线模式只在内存中传递录音。
 
 const serviceId = 'speech';
 const sampleRate = 16000;
 const maxRecordingMs = 60000;
 const micIcon = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><rect x="6" y="2" width="4" height="8" rx="2"/><path d="M4 7v1a4 4 0 0 0 8 0V7m-4 5v2m-2 0h4"/></svg>';
 const stopIcon = '<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.3" fill="currentColor"/></svg>';
-const cancelIcon = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M5 5l6 6m0-6-6 6"/></svg>';
+const busyIcons = '<svg class="voice-spinner" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5" opacity=".24"/><path d="M8 3a5 5 0 0 1 5 5"/></svg>'
+    + '<svg class="voice-cancel" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M5 5l6 6m0-6-6 6"/></svg>';
+const busyStyles = `
+    #offline-voice-input .voice-cancel,
+    #offline-voice-input:is(:hover, :focus-visible) .voice-spinner { display: none; }
+    #offline-voice-input:is(:hover, :focus-visible) .voice-cancel { display: block; }
+    @media (prefers-reduced-motion: no-preference) {
+        #offline-voice-input .voice-spinner { animation: cadt-voice-loading .85s linear infinite; }
+    }
+    @keyframes cadt-voice-loading { to { transform: rotate(360deg); } }
+`;
 
 // WebView2 录出的 Opus 先由 Web Audio 解码、重采样和混成单声道。
 // 本机引擎直接读取 16 kHz 单声道 PCM WAV。
@@ -92,13 +102,70 @@ async function prepareEngine(cadt, signal) {
     throw new Error('本机语音引擎加载超时，请重试');
 }
 
-async function transcribe(recording, port, signal) {
-    const wav = await recordingToWav(recording);
-    signal.throwIfAborted();
+async function transcribeOffline(wav, port, signal) {
     const response = await localRequest(port, '/inference', AbortSignal.any([signal, AbortSignal.timeout(120000)]), wav);
     if (response.status === 429) throw new Error('本机语音引擎正在处理另一段录音，请稍后重试');
     if (!response.ok) throw new Error(`本机识别服务返回 HTTP ${response.status}`);
-    return normalizeChinesePunctuation((await response.text()).trim());
+    return response.text();
+}
+
+function recordingPreferences(root) {
+    try {
+        return JSON.parse(root.dataset.voiceInputPreferences || '{}') || {};
+    } catch {
+        // 旧版宿主没有语音设置；属性异常时也使用离线默认值。
+        return {};
+    }
+}
+
+async function encodeRecordingForBackend(wav, signal) {
+    const bytes = new Uint8Array(await wav.arrayBuffer());
+    signal.throwIfAborted();
+    let binary = '';
+    for (let start = 0; start < bytes.length; start += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(start, start + 0x8000));
+    }
+    return btoa(binary);
+}
+
+async function prepareMcpRecording(prefs, backend) {
+    if (!prefs.mcpTool) throw new Error('请在设置 → AI 助手选择 MCP 转写工具');
+    if (!backend?.MCPRecordingTools || !backend?.MCPTranscribeRecording) {
+        throw new Error('当前应用版本不支持麦克风录音走 MCP');
+    }
+    const tools = await backend.MCPRecordingTools();
+    if (!tools?.includes(prefs.mcpTool)) throw new Error('MCP 转写工具未就绪，请在设置中检查');
+    return async (wav, signal) => backend.MCPTranscribeRecording(prefs.mcpTool, await encodeRecordingForBackend(wav, signal));
+}
+
+async function prepareProviderRecording(backend) {
+    if (!backend?.WebToolsConfigGet || !backend?.ExternalASR) {
+        throw new Error('当前应用版本不支持服务商转写');
+    }
+    const config = await backend.WebToolsConfigGet();
+    if (config?.enabled !== true || config.apiKeySet !== true || config.capabilities?.asr?.mode !== 'provider') {
+        throw new Error('请在外部工具中启用服务提供商、填写 API Key，并将语音识别来源设为服务提供商');
+    }
+    const destination = new URL(config.baseUrl || config.defaultBaseUrl);
+    const transcribeWav = async (wav, signal) => {
+        const audio = await encodeRecordingForBackend(wav, signal);
+        const current = await backend.WebToolsConfigGet();
+        if (new URL(current.baseUrl || current.defaultBaseUrl).href !== destination.href) {
+            throw new Error('服务商地址已改变，请重新录音');
+        }
+        signal.throwIfAborted();
+        const result = await backend.ExternalASR('voice-input.wav', '', audio);
+        return String(result?.text ?? '');
+    };
+    return {transcribeWav, host: destination.host};
+}
+
+async function transcribe(recording, job) {
+    const signal = job.controller.signal;
+    const wav = await recordingToWav(recording);
+    signal.throwIfAborted();
+    const text = (await job.transcribeWav(wav, signal)).trim();
+    return job.prefs.chinesePunctuation === false ? text : normalizeChinesePunctuation(text);
 }
 
 function normalizeChinesePunctuation(text) {
@@ -242,6 +309,7 @@ function mount(cadt) {
     const button = document.createElement('button');
     const copy = document.createElement('button');
     const wave = document.createElement('canvas');
+    const style = document.createElement('style');
     const lifetime = new AbortController();
     const on = {signal: lifetime.signal};
     let active = null;
@@ -249,6 +317,7 @@ function mount(cadt) {
     let composing = false;
 
     button.id = 'offline-voice-input';
+    button.dataset.voiceSettings = 'true';
     button.type = copy.type = 'button';
     button.className = copy.className = 'ai-pill';
     button.style.minWidth = '28px';
@@ -257,25 +326,32 @@ function mount(cadt) {
     wave.setAttribute('aria-hidden', 'true');
     wave.style.cssText = 'width:96px;height:24px;min-width:32px;flex:0 1 auto;color:var(--muted);pointer-events:none';
     copy.textContent = '复制转写';
+    style.textContent = busyStyles;
+    document.head.appendChild(style);
     anchorButton.before(copy, wave, button);
 
     function refresh() {
         const phase = active?.phase;
+        const prefs = recordingPreferences(document.documentElement);
         const recording = phase === 'recording';
         const label = {
-            preparing: '正在启动本机语音引擎，点击取消',
-            recording: '正在录音，点击停止并转写',
-            transcribing: '正在本机转写，点击取消',
-        }[phase] || '离线语音输入';
-        button.innerHTML = recording ? stopIcon : phase ? cancelIcon : micIcon;
+            preparing: '正在准备语音引擎，点击取消',
+            recording: active?.providerHost
+                ? `正在录音，点击停止并上传至 ${active.providerHost} 转写`
+                : '正在录音，点击停止并转写',
+            transcribing: '正在转写，点击取消',
+        }[phase] || {mcp: 'MCP 语音输入', provider: '服务商语音输入，停录后上传音频'}[prefs.source] || '离线语音输入';
+        button.innerHTML = recording ? stopIcon : phase ? busyIcons : micIcon;
         button.dataset.tip = label;
         button.setAttribute('aria-label', label);
         button.setAttribute('aria-pressed', String(recording));
+        button.setAttribute('aria-busy', String(phase === 'preparing' || phase === 'transcribing'));
         button.classList.toggle('active', !!phase);
         button.style.color = recording ? 'var(--danger, #e05252)' : '';
         button.style.background = recording ? 'color-mix(in srgb, var(--danger, #e05252) 12%, transparent)' : '';
-        copy.classList.toggle('hidden', !pendingText);
-        wave.classList.toggle('hidden', !recording || !active?.stopWaveform);
+        button.classList.toggle('hidden', prefs.enabled === false);
+        copy.classList.toggle('hidden', prefs.enabled === false || !pendingText);
+        wave.classList.toggle('hidden', !recording || !active?.stopWaveform || prefs.waveform === false);
     }
 
     function end(job, message) {
@@ -304,7 +380,7 @@ function mount(cadt) {
     async function onResult(job, recording) {
         try {
             if (!recording.size) throw new Error('录音为空，请再说一次');
-            const text = await transcribe(recording, job.port, job.controller.signal);
+            const text = await transcribe(recording, job);
             if (active !== job) return;
             if (!text) throw new Error('没有识别到内容，请再说一次');
             const {host, sessionId} = job;
@@ -318,14 +394,15 @@ function mount(cadt) {
                 end(job, '转写完成，点击输入区旁的「复制转写」取回文字');
             }
         } catch (error) {
-            end(job, error.name === 'TimeoutError' ? '本机转写超时' : `离线语音输入：${error.message}`);
+            end(job, error.name === 'TimeoutError' ? '语音转写超时' : `语音输入：${error.message}`);
         }
     }
 
     async function start() {
+        const prefs = recordingPreferences(document.documentElement);
         const host = window.__lens?.aiPanel;
         const sessionId = host?.bridgeGetState?.()?.viewingSessionId;
-        if (!sessionId || composing || input.disabled || input.readOnly) return;
+        if (prefs.enabled === false || !sessionId || composing || input.disabled || input.readOnly) return;
         if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder !== 'function') {
             cadt.flash('当前 WebView2 无法访问麦克风');
             return;
@@ -333,7 +410,7 @@ function mount(cadt) {
         const anchor = document.activeElement === input
             ? {value: input.value, start: input.selectionStart, end: input.selectionEnd, changed: false}
             : null;
-        const job = {anchor, host, sessionId, controller: new AbortController(), phase: 'preparing'};
+        const job = {anchor, host, sessionId, prefs, controller: new AbortController(), phase: 'preparing'};
         active = job;
         refresh();
         const {signal} = job.controller;
@@ -343,7 +420,16 @@ function mount(cadt) {
         });
         signal.addEventListener('abort', off, {once: true});
         try {
-            job.port = await prepareEngine(cadt, signal);
+            if (prefs.source === 'mcp') {
+                job.transcribeWav = await prepareMcpRecording(prefs, window.__backend);
+            } else if (prefs.source === 'provider') {
+                const provider = await prepareProviderRecording(window.__backend);
+                job.transcribeWav = provider.transcribeWav;
+                job.providerHost = provider.host;
+            } else {
+                const port = await prepareEngine(cadt, signal);
+                job.transcribeWav = (wav, requestSignal) => transcribeOffline(wav, port, requestSignal);
+            }
             signal.throwIfAborted();
             const stream = await navigator.mediaDevices.getUserMedia({audio: true});
             if (signal.aborted) {
@@ -365,12 +451,18 @@ function mount(cadt) {
                 NotFoundError: '未检测到麦克风',
                 NotReadableError: '麦克风无法使用，可能被其他应用占用',
             }[error.name] || error.message;
-            end(job, `离线语音输入：${hint}`);
+            end(job, `语音输入：${hint}`);
         }
     }
 
     button.addEventListener('mousedown', event => {
         if (document.activeElement === input) event.preventDefault();
+    }, on);
+    window.addEventListener('cadt-voice-input-settings', () => {
+        const prefs = recordingPreferences(document.documentElement);
+        if (active && (prefs.enabled === false || prefs.source !== active.prefs.source
+            || (prefs.source === 'mcp' && prefs.mcpTool !== active.prefs.mcpTool))) end(active);
+        else refresh();
     }, on);
     button.addEventListener('click', event => {
         if (!event.isTrusted) return;
@@ -414,6 +506,7 @@ function mount(cadt) {
         button.remove();
         copy.remove();
         wave.remove();
+        style.remove();
     };
     window.addEventListener('pagehide', dispose, on);
     refresh();
