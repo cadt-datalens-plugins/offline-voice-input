@@ -8,6 +8,7 @@ const silenceMs = 8000;
 const speechRms = 0.008;
 const voiceConsentKey = 'cadt.offline-voice-input.upload-origin';
 const voiceShortcut = 'Ctrl+Shift+Space';
+const holdDelayMs = 250;
 const micIcon = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><rect x="6" y="2" width="4" height="8" rx="2"/><path d="M4 7v1a4 4 0 0 0 8 0V7m-4 5v2m-2 0h4"/></svg>';
 const stopIcon = '<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.3" fill="currentColor"/></svg>';
 const busyIcons = '<svg class="voice-spinner" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5" opacity=".24"/><path d="M8 3a5 5 0 0 1 5 5"/></svg>'
@@ -334,6 +335,69 @@ function isVoiceShortcut(event) {
         && event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey;
 }
 
+function voiceHoldAction(event) {
+    const modifier = event.key === 'Control' || event.key === 'Alt';
+    if (event.type === 'keyup') {
+        return modifier && (!event.ctrlKey || !event.altKey) ? 'release' : '';
+    }
+    if (!modifier || event.isComposing || event.keyCode === 229
+        || event.shiftKey || event.metaKey || event.getModifierState?.('AltGraph')) return 'cancel';
+    return !event.repeat && event.ctrlKey && event.altKey ? 'start' : '';
+}
+
+function bindVoiceHold({canStart, start, stop}, signal) {
+    let timer = 0;
+    const on = {signal, capture: true};
+    function clearHold() {
+        clearTimeout(timer);
+        timer = 0;
+    }
+    const cancel = () => { clearHold(); stop(true); };
+    const release = () => { clearHold(); stop(false); };
+    function onKey(event) {
+        if (!event.isTrusted) return;
+        if (event.type === 'keydown' && event.key === 'Escape') { clearHold(); return; }
+        switch (voiceHoldAction(event)) {
+            case 'start':
+                if (!timer && canStart()) {
+                    // 给现有 Ctrl+Alt+字母 快捷键留出触发时间。
+                    timer = setTimeout(() => {
+                        timer = 0;
+                        if (canStart()) start();
+                    }, holdDelayMs);
+                }
+                break;
+            case 'release': release(); break;
+            case 'cancel': cancel(); break;
+        }
+    }
+    window.addEventListener('keydown', onKey, on);
+    window.addEventListener('keyup', onKey, on);
+    window.addEventListener('blur', cancel, {signal});
+    document.addEventListener('visibilitychange', () => { if (document.hidden) cancel(); }, {signal});
+    signal.addEventListener('abort', clearHold, {once: true});
+}
+
+function bindVoiceToggle(input, button, {allowed, toggle, cancel}, signal) {
+    const on = {signal, capture: true};
+    button.addEventListener('mousedown', event => {
+        if (document.activeElement === input) event.preventDefault();
+    }, {signal});
+    input.addEventListener('keydown', event => {
+        if (!event.isTrusted || !isVoiceShortcut(event) || !allowed()) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (!event.repeat) toggle();
+    }, on);
+    const cancelOnEscape = event => {
+        if (event.key !== 'Escape' || event.isComposing || !cancel()) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    };
+    input.addEventListener('keydown', cancelOnEscape, on);
+    button.addEventListener('keydown', cancelOnEscape, on);
+}
+
 function requestVoiceAction(dialog, {heading, message, action, cancel}, signal) {
     if (signal.aborted) return Promise.resolve(false);
     dialog.querySelector('h2').textContent = heading;
@@ -550,7 +614,8 @@ function mount(cadt) {
             transcribing: '正在转写，点击取消',
         }[phase] || {mcp: 'MCP 语音输入', provider: '服务商语音输入，停录后上传音频'}[prefs.source] || '离线语音输入';
         button.innerHTML = recording ? stopIcon : phase ? busyIcons : micIcon;
-        button.dataset.tip = phase ? label : `${label}（${voiceShortcut}）`;
+        const keys = prefs.holdToRecord === true ? `${voiceShortcut} / 按住 Ctrl+Alt` : voiceShortcut;
+        button.dataset.tip = phase ? label : `${label}（${keys}）`;
         button.setAttribute('aria-label', label);
         button.setAttribute('aria-keyshortcuts', 'Control+Shift+Space');
         button.setAttribute('aria-pressed', String(recording));
@@ -606,11 +671,14 @@ function mount(cadt) {
         }
     }
 
-    async function start() {
+    const canUseVoice = () => !composing && !dialog.open && !input.disabled && !input.readOnly
+        && recordingPreferences(document.documentElement).enabled !== false && window.__lens?.aiPanel?.isOpen();
+
+    async function start(hold = false) {
         const prefs = recordingPreferences(document.documentElement);
         const host = window.__lens?.aiPanel;
         const sessionId = host?.bridgeGetState?.()?.viewingSessionId;
-        if (prefs.enabled === false || !sessionId || !host.isOpen() || dialog.open || composing || input.disabled || input.readOnly) return;
+        if (active || !sessionId || !canUseVoice()) return;
         if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder !== 'function') {
             showVoiceError('当前 WebView2 无法访问麦克风');
             return;
@@ -618,7 +686,7 @@ function mount(cadt) {
         const anchor = document.activeElement === input
             ? {value: input.value, start: input.selectionStart, end: input.selectionEnd, changed: false}
             : null;
-        const job = {anchor, host, sessionId, prefs, controller: new AbortController(), phase: 'preparing'};
+        const job = {anchor, host, sessionId, prefs, hold, controller: new AbortController(), phase: 'preparing'};
         active = job;
         refresh();
         const {signal} = job.controller;
@@ -656,12 +724,10 @@ function mount(cadt) {
         }
     }
 
-    button.addEventListener('mousedown', event => {
-        if (document.activeElement === input) event.preventDefault();
-    }, on);
     window.addEventListener('cadt-voice-input-settings', () => {
         const prefs = recordingPreferences(document.documentElement);
         if (active && (prefs.enabled === false || prefs.source !== active.prefs.source
+            || (active.hold && active.phase !== 'transcribing' && prefs.holdToRecord !== true)
             || (prefs.source === 'mcp' && prefs.mcpTool !== active.prefs.mcpTool))) end(active);
         else refresh();
     }, on);
@@ -686,25 +752,24 @@ function mount(cadt) {
     input.addEventListener('input', () => { if (active?.anchor) active.anchor.changed = true; }, on);
     input.addEventListener('compositionstart', () => { composing = true; }, on);
     input.addEventListener('compositionend', () => { composing = false; }, on);
-    input.addEventListener('keydown', event => {
-        if (!event.isTrusted || !isVoiceShortcut(event) || composing || dialog.open
-            || input.disabled || input.readOnly || recordingPreferences(document.documentElement).enabled === false
-            || !window.__lens?.aiPanel?.isOpen()) return;
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        if (event.repeat) return;
-        if (active?.phase === 'recording') finish(active);
-        else if (!active) void start();
-    }, {...on, capture: true});
-    const cancelOnEscape = event => {
-        if (event.key !== 'Escape' || event.isComposing || !active) return;
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        end(active);
-    };
-    for (const target of [input, button]) {
-        target.addEventListener('keydown', cancelOnEscape, {...on, capture: true});
-    }
+    bindVoiceToggle(input, button, {
+        allowed: canUseVoice,
+        toggle: () => {
+            if (active?.phase === 'recording') finish(active);
+            else if (!active) void start();
+        },
+        cancel: () => { if (!active) return false; end(active); return true; },
+    }, lifetime.signal);
+    bindVoiceHold({
+        canStart: () => !active && document.activeElement === input && canUseVoice()
+            && recordingPreferences(document.documentElement).holdToRecord === true,
+        start: () => void start(true),
+        stop: cancelled => {
+            if (!active?.hold || active.phase === 'transcribing') return;
+            if (!cancelled && active.phase === 'recording') finish(active);
+            else end(active);
+        },
+    }, lifetime.signal);
     // 面板折叠时停止录音。已提交给本机的转写可以完成，文字留在「复制转写」。
     const visibility = new MutationObserver(() => {
         if (active && active.phase !== 'transcribing' && !active.host.isOpen()) end(active);
