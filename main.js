@@ -458,7 +458,6 @@ function createVoiceControls(anchorButton) {
 async function prepareTranscriber(job, cadt, dialog, consent) {
     const {prefs, controller: {signal}} = job;
     if (prefs.source === 'mcp') {
-        job.sourceLabel = 'MCP';
         return prepareMcpRecording(prefs, window.__backend);
     }
     if (prefs.source === 'provider') {
@@ -478,11 +477,9 @@ async function prepareTranscriber(job, cadt, dialog, consent) {
             consent.remember(provider.origin);
         }
         job.providerHost = provider.host;
-        job.sourceLabel = provider.host;
         return provider.transcribeWav;
     }
     const port = await prepareEngine(cadt, signal);
-    job.sourceLabel = '离线';
     return (wav, requestSignal) => transcribeOffline(wav, port, requestSignal);
 }
 
@@ -564,7 +561,6 @@ function mount(cadt) {
     function finish(job) {
         if (active !== job || job.phase !== 'recording') return;
         job.phase = 'transcribing';
-        job.transcriptionStartedAt = performance.now();
         job.stopMonitoring?.();
         try {
             job.stopRecording();
@@ -581,15 +577,14 @@ function mount(cadt) {
             if (active !== job) return;
             if (!text) throw new Error('没有识别到内容，请再说一次');
             const {host, sessionId} = job;
-            const summary = `${job.sourceLabel} · ${((performance.now() - job.transcriptionStartedAt) / 1000).toFixed(1)} 秒`;
             const anchor = draftInsertionAnchor(input.value, job.anchor, document.activeElement === input);
             if (anchor && !job.sessionChanged && !composing && host.isOpen() && !input.disabled && !input.readOnly
                 && host.bridgeComposerExpandState(sessionId)?.ok) {
                 insertDraft(input, anchor, text);
-                end(job, `转写已插入草稿（${summary}）`);
+                end(job, '转写已插入草稿');
             } else {
                 pendingText = text;
-                end(job, `转写完成（${summary}），点击「复制转写」取回文字`);
+                end(job, '点击「复制转写」取回文字');
             }
         } catch (error) {
             end(job, error.name === 'TimeoutError' ? '语音转写超时' : `语音输入：${error.message}`);
