@@ -160,10 +160,19 @@ async function prepareProviderRecording(backend) {
         throw new Error('请更新 CaDt-DataLens 后使用服务商转写');
     }
     const config = await backend.WebToolsConfigGet();
-    if (config?.enabled !== true || config.apiKeySet !== true || config.capabilities?.asr?.mode !== 'provider') {
+    // 服务提供商可配置多家：语音识别绑定的那一家（capabilities.asr.providerId）
+    // 必须已启用且配了 Key；旧单份配置形状（enabled/apiKeySet/baseUrl）仍兼容读。
+    const asrCap = config?.capabilities?.asr;
+    const bound = asrCap?.mode === 'provider'
+        ? (config.providers || []).find((p) => p && p.id === asrCap.providerId)
+        : null;
+    const ready = bound
+        ? (bound.enabled === true && bound.apiKeySet === true)
+        : (config?.enabled === true && config.apiKeySet === true && asrCap?.mode === 'provider');
+    if (!ready) {
         throw new Error('请在外部工具中启用服务提供商、填写 API Key，并将语音识别来源设为服务提供商');
     }
-    const baseUrl = config.baseUrl || config.defaultBaseUrl;
+    const baseUrl = (bound && bound.baseUrl) || config.baseUrl || config.defaultBaseUrl;
     const destination = new URL(baseUrl);
     if (!['http:', 'https:'].includes(destination.protocol) || destination.username || destination.password) {
         throw new Error('服务商基础地址无效');
@@ -383,19 +392,22 @@ function createVoiceDialog() {
     return dialog;
 }
 
-async function guideMicrophonePermission(dialog, signal, flash) {
-    const accepted = await requestVoiceAction(dialog, {
-        heading: '麦克风权限被拒绝',
-        message: '进入 Windows 的麦克风隐私设置，打开「麦克风访问权限」和「允许桌面应用访问麦克风」，然后再点麦克风重试。',
-        action: '打开系统设置',
-        cancel: '关闭',
-    }, signal);
-    if (!accepted) return;
+function showVoiceError(body) {
+    const center = window.__lens?.messageCenter;
+    if (typeof center?.add === 'function') {
+        // 旧版宿主只识别 toast，新版用 toastOnly 避免留下历史消息。
+        center.add({kind: 'error', title: '语音输入', body}, {toast: true, toastOnly: true});
+    } else {
+        console.warn('语音输入：' + body);
+    }
+}
+
+async function openMicrophoneSettings() {
     try {
         if (!window.runtime?.BrowserOpenURL) throw new Error('系统设置入口不可用');
         await window.runtime.BrowserOpenURL('ms-settings:privacy-microphone');
     } catch {
-        flash('请打开 Windows 设置 → 隐私和安全性 → 麦克风');
+        showVoiceError('请打开 Windows 设置 → 隐私和安全性 → 麦克风');
     }
 }
 
@@ -429,29 +441,31 @@ function handleRecording(stream, job, handlers) {
 function createVoiceControls(anchorButton) {
     const button = document.createElement('button');
     const copy = document.createElement('button');
+    const settings = document.createElement('button');
     const wave = document.createElement('canvas');
     const duration = document.createElement('span');
     const style = document.createElement('style');
     button.id = 'offline-voice-input';
     button.dataset.voiceSettings = 'true';
-    button.type = copy.type = 'button';
-    button.className = copy.className = 'ai-pill';
+    button.type = copy.type = settings.type = 'button';
+    button.className = copy.className = settings.className = 'ai-pill';
     button.style.minWidth = '28px';
     button.style.paddingInline = '5px';
     wave.id = 'offline-voice-waveform';
     wave.setAttribute('aria-hidden', 'true');
     wave.style.cssText = 'width:96px;height:24px;min-width:32px;flex:0 1 auto;color:var(--muted);pointer-events:none';
     copy.textContent = '复制转写';
+    settings.textContent = '打开麦克风设置';
     duration.className = 'offline-voice-status';
     duration.id = 'offline-voice-duration';
     duration.title = '已录音时长';
     duration.setAttribute('aria-hidden', 'true');
     style.textContent = voiceStyles;
     document.head.appendChild(style);
-    anchorButton.before(copy, duration, wave, button);
+    anchorButton.before(copy, settings, duration, wave, button);
     const dialog = createVoiceDialog();
-    return {button, copy, wave, duration, dialog, dispose: () => {
-        for (const element of [button, copy, duration, wave, dialog, style]) element.remove();
+    return {button, copy, settings, wave, duration, dialog, dispose: () => {
+        for (const element of [button, copy, settings, duration, wave, dialog, style]) element.remove();
     }};
 }
 
@@ -515,13 +529,14 @@ function mount(cadt) {
     if (!input || !anchorButton?.parentElement) return;
     const panel = input.closest('#ai-panel');
     const controls = createVoiceControls(anchorButton);
-    const {button, copy, wave, duration, dialog} = controls;
+    const {button, copy, settings, wave, duration, dialog} = controls;
     const lifetime = new AbortController();
     const on = {signal: lifetime.signal};
     const consent = voiceConsent();
     let active = null;
     let pendingText = '';
     let composing = false;
+    let microphoneBlocked = false;
 
     function refresh() {
         const phase = active?.phase;
@@ -545,6 +560,7 @@ function mount(cadt) {
         button.style.background = recording ? 'color-mix(in srgb, var(--danger, #e05252) 12%, transparent)' : '';
         button.classList.toggle('hidden', prefs.enabled === false);
         copy.classList.toggle('hidden', prefs.enabled === false || !pendingText);
+        settings.classList.toggle('hidden', prefs.enabled === false || !!phase || !microphoneBlocked);
         wave.classList.toggle('hidden', !recording || !active?.hasWaveform || prefs.waveform === false);
         duration.classList.toggle('hidden', !recording);
     }
@@ -555,7 +571,7 @@ function mount(cadt) {
         job.stopMonitoring?.();
         job.controller.abort();
         refresh();
-        if (message) cadt.flash(message);
+        if (message) showVoiceError(message);
     }
 
     function finish(job) {
@@ -581,13 +597,12 @@ function mount(cadt) {
             if (anchor && !job.sessionChanged && !composing && host.isOpen() && !input.disabled && !input.readOnly
                 && host.bridgeComposerExpandState(sessionId)?.ok) {
                 insertDraft(input, anchor, text);
-                end(job, '转写已插入草稿');
             } else {
                 pendingText = text;
-                end(job, '点击「复制转写」取回文字');
             }
+            end(job);
         } catch (error) {
-            end(job, error.name === 'TimeoutError' ? '语音转写超时' : `语音输入：${error.message}`);
+            end(job, error?.name === 'TimeoutError' ? '语音转写超时' : (error?.message || '语音转写失败，请重试'));
         }
     }
 
@@ -597,7 +612,7 @@ function mount(cadt) {
         const sessionId = host?.bridgeGetState?.()?.viewingSessionId;
         if (prefs.enabled === false || !sessionId || !host.isOpen() || dialog.open || composing || input.disabled || input.readOnly) return;
         if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder !== 'function') {
-            cadt.flash('当前 WebView2 无法访问麦克风');
+            showVoiceError('当前 WebView2 无法访问麦克风');
             return;
         }
         const anchor = document.activeElement === input
@@ -609,7 +624,7 @@ function mount(cadt) {
         const {signal} = job.controller;
         const off = host.bridgeOnSessionSwitch(() => {
             if (job.phase === 'transcribing') job.sessionChanged = true;
-            else end(job, '会话已切换，录音已取消');
+            else end(job);
         });
         signal.addEventListener('abort', off, {once: true});
         try {
@@ -621,22 +636,23 @@ function mount(cadt) {
                 stream.getTracks().forEach(track => track.stop());
                 return;
             }
+            microphoneBlocked = false;
             handleRecording(stream, job, {fail: end, result: onResult});
             job.phase = 'recording';
             job.hasWaveform = watchRecording(job, stream, controls, finish);
             refresh();
         } catch (error) {
             if (active !== job) return;
-            if (error.name === 'NotAllowedError' || error.name === 'SecurityError') {
-                end(job);
-                await guideMicrophonePermission(dialog, lifetime.signal, message => cadt.flash(message));
+            if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError') {
+                microphoneBlocked = true;
+                end(job, '麦克风权限被拒绝。请打开麦克风设置，允许桌面应用访问后重试。');
                 return;
             }
             const hint = {
                 NotFoundError: '未检测到麦克风',
                 NotReadableError: '麦克风无法使用，可能被其他应用占用',
-            }[error.name] || error.message;
-            end(job, `语音输入：${hint}`);
+            }[error?.name] || error?.message || '无法开始录音，请重试';
+            end(job, hint);
         }
     }
 
@@ -652,9 +668,10 @@ function mount(cadt) {
     button.addEventListener('click', event => {
         if (!event.isTrusted) return;
         if (active?.phase === 'recording') finish(active);
-        else if (active) end(active, '语音输入已取消');
+        else if (active) end(active);
         else void start();
     }, on);
+    settings.addEventListener('click', openMicrophoneSettings, on);
     copy.addEventListener('click', async () => {
         const text = pendingText;
         try {
@@ -662,9 +679,8 @@ function mount(cadt) {
             else await navigator.clipboard.writeText(text);
             if (pendingText === text) pendingText = '';
             refresh();
-            cadt.flash('已复制转写文字');
         } catch {
-            cadt.flash('暂时无法复制转写文字，请再试一次');
+            showVoiceError('暂时无法复制转写文字，请再试一次');
         }
     }, on);
     input.addEventListener('input', () => { if (active?.anchor) active.anchor.changed = true; }, on);
@@ -684,7 +700,7 @@ function mount(cadt) {
         if (event.key !== 'Escape' || event.isComposing || !active) return;
         event.preventDefault();
         event.stopImmediatePropagation();
-        end(active, '语音输入已取消');
+        end(active);
     };
     for (const target of [input, button]) {
         target.addEventListener('keydown', cancelOnEscape, {...on, capture: true});
